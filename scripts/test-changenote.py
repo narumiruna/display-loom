@@ -10,13 +10,13 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 GIT = shutil.which("git")
 BATCH = ".changenote/releases.json"
+VERSION_FILE = "Configuration/Version.xcconfig"
 
 
 class TemporaryTests(unittest.TestCase):
@@ -56,7 +56,7 @@ class ChangenoteTests(TemporaryTests):
             destination = self.root / filename
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / filename, destination)
-        self.version_file = self.root / "Configuration/Version.xcconfig"
+        self.version_file = self.root / VERSION_FILE
         self.version = self.version_file.read_text().split("=", 1)[1].strip()
         major, minor, patch = map(int, self.version.split("."))
         self.next_version = f"{major}.{minor}.{patch + 1}"
@@ -89,20 +89,22 @@ class ChangenoteTests(TemporaryTests):
         self.run_command("changenote", "version")
         self.assertEqual(self.snapshot(self.root), before)
 
-    def test_patch_updates_version_changelog_and_batch_only(self):
+    def test_patch_updates_version_and_changelog_and_removes_legacy_batch(self):
         project = self.snapshot(self.root / "DisplayLoom.xcodeproj")
         spec = (self.root / "project.yml").read_bytes()
+        (self.root / BATCH).write_text("[]\n")
         self.add_note()
         plan = json.loads(self.run_command("changenote", "status").stdout)
         self.assertEqual(plan[0]["version"], self.next_version)
-        self.run_command("changenote", "version")
+        applied = json.loads(self.run_command("changenote", "version").stdout)
+        self.assertEqual(applied, plan)
+        self.assertEqual(applied[0]["tag"], f"v{self.next_version}")
         self.assertEqual(
             self.version_file.read_text(),
             f"MARKETING_VERSION = {self.next_version}\n",
         )
         self.assertFalse((self.root / ".changenote/regression-check.md").exists())
-        batch = json.loads((self.root / BATCH).read_text())
-        self.assertEqual(batch[0]["tag"], f"v{self.next_version}")
+        self.assertFalse((self.root / BATCH).exists())
         notes = self.run_command(
             "changenote",
             "release-notes",
@@ -146,12 +148,6 @@ class WorkflowTests(TemporaryTests):
     def step(self, job, name):
         return next(step for step in self.jobs[job]["steps"] if step.get("name") == name)
 
-    def operation(self, job, operation):
-        return next(
-            step for step in self.jobs[job]["steps"]
-            if step.get("with", {}).get("operation") == operation
-        )
-
     def expression(self, value):
         return " ".join(value.removeprefix("${{").removesuffix("}}").split())
 
@@ -161,7 +157,7 @@ class WorkflowTests(TemporaryTests):
 
     def prepare_git(self):
         self.run_command(GIT, "init", "--quiet", "--initial-branch=main", "--template=")
-        commit = self.commit_file(BATCH, "[]\n")
+        commit = self.commit_file(VERSION_FILE, "MARKETING_VERSION = 1.2.2\n")
         commands = self.root / "mock-bin"
         commands.mkdir()
         log = shlex.quote(str(self.remote_writes))
@@ -191,38 +187,9 @@ exit 99
         )
         return self.run_command(GIT, "rev-parse", "HEAD").stdout.strip()
 
-    def test_main_push_and_manual_operations_route_separately(self):
-        self.assertEqual(set(self.workflow["on"]), {"push", "workflow_dispatch"})
-        self.assertEqual(self.workflow["on"]["push"]["branches"], ["main"])
-        operation = self.workflow["on"]["workflow_dispatch"]["inputs"]["operation"]
-        self.assertEqual(operation["type"], "choice")
-        self.assertEqual(operation["default"], "manage-pr")
-        self.assertEqual(set(operation["options"]), {"manage-pr", "retry-publication"})
-        self.assertEqual(set(self.jobs), {"release-pr", "select", "package", "publish"})
-        cases = (
-            ("push", "main", "", {"release-pr", "select"}),
-            ("push", "topic", "", set()),
-            ("workflow_dispatch", "main", "manage-pr", {"release-pr"}),
-            ("workflow_dispatch", "main", "retry-publication", {"select"}),
-            ("workflow_dispatch", "topic", "manage-pr", set()),
-            ("workflow_dispatch", "topic", "retry-publication", set()),
-            ("workflow_dispatch", "main", "unknown", set()),
-            ("pull_request", "main", "", set()),
-            ("pull_request_target", "main", "", set()),
-        )
-        for event, branch, operation, expected in cases:
-            with self.subTest(event=event, branch=branch, operation=operation):
-                context = {
-                    "github": SimpleNamespace(event_name=event, ref=f"refs/heads/{branch}"),
-                    "inputs": SimpleNamespace(operation=operation),
-                }
-                selected = set()
-                for job in ("release-pr", "select"):
-                    condition = self.expression(self.jobs[job]["if"])
-                    condition = condition.replace("&&", "and").replace("||", "or")
-                    if eval(f"({condition})", {"__builtins__": {}}, context):
-                        selected.add(job)
-                self.assertEqual(selected, expected)
+    def test_only_pushes_to_main_trigger_release(self):
+        self.assertEqual(self.workflow["on"], {"push": {"branches": ["main"]}})
+        self.assertEqual(self.expression(self.jobs["select"]["if"]), "!github.event.created")
 
     def test_permissions_do_not_require_apple_secrets_or_environments(self):
         self.assertEqual(self.workflow["permissions"], {"contents": "read"})
@@ -243,53 +210,50 @@ exit 99
         for name in ("release-pr", "publish"):
             self.assertEqual(self.jobs[name]["concurrency"]["cancel-in-progress"], "false")
 
-    def test_all_changenote_operations_use_config_pin_on_ubuntu(self):
+    def test_changenote_steps_use_matching_cli_and_action_pins(self):
         config = json.loads((ROOT / ".changenote/config.json").read_text())
-        pin = re.search(r"/changenote/([0-9a-f]{40})/schema\.json$", config["$schema"])
-        self.assertIsNotNone(pin)
-        expected_action = f"narumiruna/changenote/release@{pin.group(1)}"
-        operations = []
-        for name, job in self.jobs.items():
-            for step in job["steps"]:
-                if step.get("uses", "").startswith("narumiruna/changenote/"):
-                    self.assertEqual(step["uses"], expected_action)
-                    self.assertEqual(job["runs-on"], "ubuntu-latest")
-                    self.assertEqual(step["with"]["base-branch"], "main")
-                    operations.append((name, step["with"]["operation"]))
-        self.assertCountEqual(
-            operations,
-            [("release-pr", "manage-pr"), ("select", "select"), ("publish", "publish")],
+        version = self.workflow["env"]["CHANGENOTE_VERSION"]
+        self.assertTrue(config["$schema"].endswith(f"/v{version}/schema.json"))
+        actions = (
+            ("release-pr", "Manage Release PR", "changenote/action"),
+            ("select", "Inspect verified release", "changenote/action/inspect"),
+            ("publish", "Publish verified tag and release notes", "changenote/action/publish"),
         )
-        preparation = self.step("release-pr", "Check out main")
-        self.assertEqual(preparation["with"]["ref"], "main")
-        request = self.step("select", "Check release request")
-        self.assertEqual(request["id"], "request")
+        pins = set()
+        for job, name, expected_action in actions:
+            step = self.step(job, name)
+            action, pin = step["uses"].split("@")
+            self.assertEqual(action, expected_action)
+            self.assertRegex(pin, r"^[0-9a-f]{40}$")
+            pins.add(pin)
+            self.assertEqual(step["with"]["version"], "v${{ env.CHANGENOTE_VERSION }}")
+            self.assertEqual(step["with"]["base-branch"], "main")
+            self.assertEqual(self.jobs[job]["runs-on"], "ubuntu-latest")
+        self.assertEqual(len(pins), 1)
+        self.assertNotIn("push-git-tags", self.step("release-pr", "Manage Release PR")["with"])
+        self.assertNotIn("create-github-releases", self.step("release-pr", "Manage Release PR")["with"])
+
+    def test_select_only_inspects_version_changes_and_accepts_pending_publication(self):
+        request = self.step("select", "Check for a version change")
+        inspect = self.step("select", "Inspect verified release")
+        guard = self.step("select", "Select release from triggering push")
         self.assertEqual(self.expression(request["env"]["BEFORE"]), "github.event.before")
-        selection = self.operation("select", "select")
-        self.assertEqual(selection["id"], "select")
-        self.assertEqual(self.expression(selection["if"]), "steps.request.outputs.publish == 'true'")
-        self.assertEqual(
-            self.expression(selection["with"]["retry"]),
-            "github.event_name == 'workflow_dispatch' && inputs.operation == 'retry-publication'",
-        )
-        guard = self.step("select", "Check automatic release selection")
-        self.assertEqual(
-            self.expression(guard["if"]),
-            "github.event_name == 'push' && steps.select.outputs.release-commit != ''",
-        )
+        self.assertEqual(self.expression(inspect["if"]), "steps.change.outputs.changed == 'true'")
+        self.assertEqual(self.expression(guard["if"]), "steps.inspect.outputs.publication-needed == 'true'")
         self.assertEqual(self.expression(guard["env"]["BEFORE"]), "github.event.before")
-        self.assertEqual(self.expression(guard["env"]["RELEASE_COMMIT"]), "steps.select.outputs.release-commit")
+        self.assertEqual(self.expression(guard["env"]["RELEASE_COMMIT"]), "steps.inspect.outputs.release-commit")
+        self.assertEqual(self.expression(guard["env"]["RELEASES"]), "steps.inspect.outputs.releases")
 
     def test_build_and_publish_use_the_exact_selected_commit(self):
-        selection = self.jobs["select"]
-        for output in ("release-commit", "releases"):
-            self.assertEqual(self.expression(selection["outputs"][output]), f"steps.select.outputs.{output}")
+        outputs = self.jobs["select"]["outputs"]
+        self.assertEqual(self.expression(outputs["release-commit"]), "steps.inspect.outputs.release-commit")
+        self.assertEqual(self.expression(outputs["version"]), "steps.select.outputs.version")
         checkout = self.step("select", "Check out triggering commit")["with"]
         self.assertEqual(checkout["fetch-depth"], "0")
         self.assertEqual(self.expression(checkout.get("ref", "github.sha")), "github.sha")
         package = self.jobs["package"]
         self.assertEqual(package["needs"], "select")
-        self.assertEqual(self.expression(package["if"]), "needs.select.outputs.release-commit != ''")
+        self.assertEqual(self.expression(package["if"]), "needs.select.outputs.version != ''")
         self.assertTrue(package["runs-on"].startswith("macos-"))
         for job in ("package", "publish"):
             checkout = self.step(job, "Check out release commit")["with"]
@@ -299,13 +263,12 @@ exit 99
         self.assertEqual(set(publication["needs"]), {"select", "package"})
         self.assertEqual(self.expression(publication.get("if", "success()")), "success()")
         self.assertNotEqual(package.get("continue-on-error"), "true")
-        publish = self.operation("publish", "publish")
+        publish = self.step("publish", "Publish verified tag and release notes")
         self.assertEqual(
             self.expression(publish["with"]["expected-release-commit"]),
             "needs.select.outputs.release-commit",
         )
         verify = self.step("publish", "Verify downloaded package")
-        self.assertEqual(verify["id"], "package")
         upload = self.step("publish", "Upload DMG and checksum")
         steps = publication["steps"]
         self.assertLess(steps.index(verify), steps.index(publish))
@@ -313,13 +276,10 @@ exit 99
         for step in (verify, publish, upload):
             self.assertNotEqual(step.get("continue-on-error"), "true")
             self.assertEqual(self.expression(step.get("if", "success()")), "success()")
-        for job, name in (("package", "Build DMG"), ("publish", "Verify downloaded package")):
-            self.assertEqual(
-                self.expression(self.step(job, name)["env"]["RELEASES"]),
-                "needs.select.outputs.releases",
-            )
-        build = self.step("package", "Build DMG")["run"]
-        self.assertIn('./scripts/package-release.sh "$version"', build)
+        build = self.step("package", "Build DMG")
+        for env in (build["env"], publication["env"]):
+            self.assertEqual(self.expression(env["VERSION"]), "needs.select.outputs.version")
+        self.assertIn('./scripts/package-release.sh "$VERSION"', build["run"])
 
     def test_package_is_universal_ad_hoc_and_tests_skip_live_displays(self):
         package = (ROOT / "scripts/package-release.sh").read_text().replace("\\\n", "")
@@ -340,7 +300,7 @@ exit 99
             self.assertIn(argument, tests)
         self.assertNotIn("RUN_VIRTUAL_DISPLAY_TESTS=1", tests)
         script_tests = self.step("package", "Run release script tests")["run"]
-        self.assertIn("uv run", script_tests)
+        self.assertIn('--with "changenote==$CHANGENOTE_VERSION"', script_tests)
         self.assertIn("scripts/tests/test_release.py", script_tests)
 
     def test_private_artifact_has_provenance_but_uploader_does_not_create_tags(self):
@@ -355,7 +315,6 @@ exit 99
         self.assertEqual(download["name"], retain["name"])
         self.assertEqual(download["path"], ".release")
         upload = self.step("publish", "Upload DMG and checksum")
-        self.assertEqual(self.expression(upload["env"]["VERSION"]), "steps.package.outputs.version")
         self.assertIn('./scripts/publish-release.sh "$VERSION"', upload["run"])
         self.assertIn('CONFIRM_PUBLISH="v$VERSION"', upload["run"])
         uploader = (ROOT / "scripts/publish-release.sh").read_text()
@@ -363,51 +322,55 @@ exit 99
         self.assertNotRegex(uploader, r"\bgh\s+release\s+(?:create|edit)\b")
         self.assertNotIn("RELEASE_TAG_MODE", json.dumps(self.workflow))
 
-    def test_release_request_only_selects_batch_changing_pushes_or_manual_retry(self):
+    def test_release_request_only_detects_version_changes(self):
         before = self.prepare_git()
-        ordinary = self.commit_file("app.txt", "Ordinary change.\n")
-        release = self.commit_file(BATCH, '[{"package":"display-loom","version":"1.2.3"}]\n')
+        ordinary = self.commit_file(BATCH, "[]\n")
+        release = self.commit_file(VERSION_FILE, "MARKETING_VERSION = 1.2.3\n")
         after = self.commit_file("README.md", "Documentation change.\n")
-        reverted = self.commit_file(BATCH, "[]\n")
+        reverted = self.commit_file(VERSION_FILE, "MARKETING_VERSION = 1.2.2\n")
         cases = (
-            ("ordinary push", "push", before, ordinary, "false"),
-            ("batch push", "push", ordinary, release, "true"),
-            ("multi-commit push", "push", before, after, "true"),
-            ("unchanged batch", "push", release, after, "false"),
-            ("reverted batch", "push", before, reverted, "false"),
-            ("initial push", "push", "0" * 40, release, "false"),
-            ("manual retry", "workflow_dispatch", "", after, "true"),
+            ("metadata-only push", before, ordinary, False),
+            ("version push", ordinary, release, True),
+            ("multi-commit push", before, after, True),
+            ("unchanged version", release, after, False),
+            ("reverted version", before, reverted, False),
         )
-        command = self.step("select", "Check release request")["run"]
-        for name, event, previous, current, expected in cases:
+        command = self.step("select", "Check for a version change")["run"]
+        for name, previous, current, changed in cases:
             with self.subTest(request=name):
                 self.output.unlink(missing_ok=True)
-                self.environment.update(GITHUB_EVENT_NAME=event, BEFORE=previous, GITHUB_SHA=current)
+                self.environment.update(BEFORE=previous, GITHUB_SHA=current)
                 self.run_command("bash", "-c", command)
-                self.assertEqual(self.output.read_text(), f"publish={expected}\n")
-                self.assertFalse(self.remote_writes.exists())
+                if changed:
+                    self.assertEqual(self.output.read_text(), "changed=true\n")
+                    self.assertFalse(self.remote_writes.exists())
+                else:
+                    self.assert_no_output_or_remote_writes()
 
     def test_release_request_fails_closed_on_invalid_diff_objects(self):
         current = self.prepare_git()
-        command = self.step("select", "Check release request")["run"]
+        command = self.step("select", "Check for a version change")["run"]
         for before, after in (("missing-before", current), (current, "f" * 40), ("", current)):
             with self.subTest(before=before, after=after):
-                self.environment.update(GITHUB_EVENT_NAME="push", BEFORE=before, GITHUB_SHA=after)
+                self.environment.update(BEFORE=before, GITHUB_SHA=after)
                 result = self.run_command("bash", "-c", command, check=False)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assert_no_output_or_remote_writes()
 
-    def test_automatic_selection_stays_inside_the_triggering_push_range(self):
+    def test_selection_returns_version_only_for_release_in_triggering_push(self):
         ancestor = self.prepare_git()
         before = self.commit_file("before.txt", "Before the push.\n")
-        release = self.commit_file(BATCH, '[{"version":"1.2.3"}]\n')
+        release = self.commit_file(VERSION_FILE, "MARKETING_VERSION = 1.2.3\n")
         trigger = self.commit_file("after.txt", "End of the triggering push.\n")
-        newer = self.commit_file(BATCH, '[{"version":"1.2.4"}]\n')
-        self.run_command(GIT, "update-ref", "refs/remotes/origin/main", newer)
+        newer = self.commit_file(VERSION_FILE, "MARKETING_VERSION = 1.2.4\n")
         self.run_command(GIT, "checkout", "--quiet", "-b", "side", before)
         divergent = self.commit_file("side.txt", "Not part of main.\n")
         self.run_command(GIT, "checkout", "--quiet", "main")
-        command = self.step("select", "Check automatic release selection")["run"]
+        command = self.step("select", "Select release from triggering push")["run"]
+        self.environment["RELEASES"] = json.dumps([
+            {"package": "other-package", "version": "9.9.9"},
+            {"package": "display-loom", "version": "1.2.3"},
+        ])
         cases = (
             ("release within push", before, release, trigger, True),
             ("release at push tip", before, release, release, True),
@@ -415,14 +378,34 @@ exit 99
             ("older ancestor", before, ancestor, trigger, False),
             ("newer release on main", before, newer, trigger, False),
             ("divergent release", before, divergent, trigger, False),
-            ("missing release", before, "f" * 40, trigger, False),
+            ("invalid release SHA", before, "f" * 40, trigger, False),
+            ("missing release", before, "", trigger, False),
             ("invalid push base", "missing-before", release, trigger, False),
         )
         for name, previous, selected, current, valid in cases:
             with self.subTest(selection=name):
+                self.output.unlink(missing_ok=True)
                 self.environment.update(BEFORE=previous, RELEASE_COMMIT=selected, GITHUB_SHA=current)
                 result = self.run_command("bash", "-c", command, check=False)
                 self.assertEqual(result.returncode == 0, valid, result.stderr)
+                if valid:
+                    self.assertEqual(self.output.read_text(), "version=1.2.3\n")
+                    self.assertFalse(self.remote_writes.exists())
+                else:
+                    self.assert_no_output_or_remote_writes()
+
+    def test_selection_rejects_missing_invalid_or_ambiguous_package_version(self):
+        before = self.prepare_git()
+        release = self.commit_file(VERSION_FILE, "MARKETING_VERSION = 1.2.3\n")
+        self.environment.update(BEFORE=before, RELEASE_COMMIT=release, GITHUB_SHA=release)
+        command = self.step("select", "Select release from triggering push")["run"]
+        for versions in ([], ["../bad"], ["1.2.3", "1.2.4"]):
+            with self.subTest(versions=versions):
+                self.environment["RELEASES"] = json.dumps([
+                    {"package": "display-loom", "version": version} for version in versions
+                ])
+                result = self.run_command("bash", "-c", command, check=False)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assert_no_output_or_remote_writes()
 
     def prepare_package(self):
@@ -435,20 +418,16 @@ exit 99
         artifact.with_suffix(".dmg.sha256").write_text(f"{digest}  {artifact.name}\n")
         head = self.run_command(GIT, "rev-parse", "HEAD").stdout.strip()
         artifact.with_suffix(".dmg.commit").write_text(f"{head}\n")
-        self.environment["RELEASES"] = json.dumps([
-            {"package": "other-package", "version": "9.9.9"},
-            {"package": "display-loom", "version": "1.2.3"},
-        ])
+        self.environment["VERSION"] = "1.2.3"
         return artifact
 
-    def test_downloaded_package_verifies_checksum_and_head_before_output(self):
+    def test_downloaded_package_verifies_checksum_and_head(self):
         self.prepare_git()
         self.prepare_package()
         self.environment["GITHUB_SHA"] = "f" * 40
         command = self.step("publish", "Verify downloaded package")["run"]
         self.run_command("bash", "-c", command)
-        self.assertEqual(self.output.read_text(), "version=1.2.3\n")
-        self.assertFalse(self.remote_writes.exists())
+        self.assert_no_output_or_remote_writes()
 
     def test_invalid_downloaded_package_stops_before_output_or_remote_writes(self):
         self.prepare_git()
@@ -456,7 +435,7 @@ exit 99
         cases = (
             "missing DMG", "missing checksum", "missing provenance", "mismatched provenance",
             "empty provenance", "empty checksum", "mismatched checksum", "corrupt DMG",
-            "checksum for another file", "invalid version", "missing package",
+            "checksum for another file",
         )
         for failure in cases:
             with self.subTest(package=failure):
@@ -485,10 +464,6 @@ exit 99
                     digest = hashlib.sha256(other.read_bytes()).hexdigest()
                     checksum.write_text(f"{digest}  {other.name}\n")
                     artifact.write_bytes(b"Corrupt DMG.\n")
-                elif failure == "invalid version":
-                    self.environment["RELEASES"] = '[{"package":"display-loom","version":"../bad"}]'
-                elif failure == "missing package":
-                    self.environment["RELEASES"] = '[]'
                 result = self.run_command("bash", "-c", command, check=False)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assert_no_output_or_remote_writes()
