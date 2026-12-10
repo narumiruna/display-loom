@@ -210,10 +210,7 @@ exit 99
         for name in ("release-pr", "publish"):
             self.assertEqual(self.jobs[name]["concurrency"]["cancel-in-progress"], "false")
 
-    def test_changenote_steps_use_matching_cli_and_action_pins(self):
-        config = json.loads((ROOT / ".changenote/config.json").read_text())
-        version = self.workflow["env"]["CHANGENOTE_VERSION"]
-        self.assertTrue(config["$schema"].endswith(f"/v{version}/schema.json"))
+    def test_changenote_steps_pin_the_action_but_use_the_default_cli(self):
         actions = (
             ("release-pr", "Manage Release PR", "changenote/action"),
             ("select", "Inspect verified release", "changenote/action/inspect"),
@@ -226,7 +223,7 @@ exit 99
             self.assertEqual(action, expected_action)
             self.assertRegex(pin, r"^[0-9a-f]{40}$")
             pins.add(pin)
-            self.assertEqual(step["with"]["version"], "v${{ env.CHANGENOTE_VERSION }}")
+            self.assertNotIn("version", step["with"])
             self.assertEqual(step["with"]["base-branch"], "main")
             self.assertEqual(self.jobs[job]["runs-on"], "ubuntu-latest")
         self.assertEqual(len(pins), 1)
@@ -300,7 +297,7 @@ exit 99
             self.assertIn(argument, tests)
         self.assertNotIn("RUN_VIRTUAL_DISPLAY_TESTS=1", tests)
         script_tests = self.step("package", "Run release script tests")["run"]
-        self.assertIn('--with "changenote==$CHANGENOTE_VERSION"', script_tests)
+        self.assertIn("--with changenote --with pyyaml", script_tests)
         self.assertIn("scripts/tests/test_release.py", script_tests)
 
     def test_private_artifact_has_provenance_but_uploader_does_not_create_tags(self):

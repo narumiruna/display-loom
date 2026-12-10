@@ -162,7 +162,7 @@ Use [changenote](https://github.com/changenote/changenote) for release notes and
 
 ## Development checks
 
-Run the release checks with [uv](https://docs.astral.sh/uv/), XcodeGen, and the pinned changenote CLI from the [release guide](docs/RELEASING.md) installed:
+Run the release checks with [uv](https://docs.astral.sh/uv/), XcodeGen, and the changenote CLI from the [release guide](docs/RELEASING.md) installed:
 
 ```sh
 just test-release

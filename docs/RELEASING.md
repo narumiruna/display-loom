@@ -4,13 +4,13 @@ Display Loom is distributed outside the Mac App Store as a universal DMG for Int
 
 ## Change notes and versions
 
-[changenote](https://github.com/changenote/changenote) manages package `display-loom`. Install the CLI version pinned in the workflow:
+[changenote](https://github.com/changenote/changenote) manages package `display-loom`. The workflow uses the latest stable CLI from PyPI. For local use, install or upgrade it with uv:
 
 ```sh
-uv tool install 'changenote==0.15.0'
+uv tool install --upgrade changenote
 ```
 
-Keep the config schema on the same version as the CLI. The [Changenote Action](https://github.com/changenote/action) has its own version; check CLI compatibility when changing either pin.
+The workflow pins the [Changenote Action](https://github.com/changenote/action) by commit SHA, not the CLI version.
 
 `Configuration/Version.xcconfig` supplies `MARKETING_VERSION` for Debug and Release. Do not override it in `project.yml` or the generated project. A version bump does not require Xcode project regeneration. `CURRENT_PROJECT_VERSION` remains a separate build number in `project.yml`; changenote does not change it.
 
@@ -100,7 +100,7 @@ It requires GitHub CLI authentication and does not create a tag or Release. All 
 
 ## Local checks
 
-With the matching changenote CLI, XcodeGen, and uv installed:
+With the latest stable changenote CLI, XcodeGen, and uv installed:
 
 ```sh
 just test-release
