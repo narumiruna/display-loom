@@ -3,13 +3,6 @@ name: Release
 on:
   push:
     branches: [main]
-  workflow_dispatch:
-    inputs:
-      operation:
-        description: Manage the Release PR or retry the latest release and DMG upload
-        type: choice
-        default: manage-pr
-        options: [manage-pr, retry-publication]
 
 permissions:
   contents: read
@@ -17,7 +10,6 @@ permissions:
 jobs:
   release-pr:
     name: Prepare Release PR
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.operation == 'manage-pr')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -30,26 +22,21 @@ jobs:
       - name: Check out main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
-          fetch-depth: 0
           persist-credentials: false
 
       - name: Manage Release PR
-        uses: narumiruna/changenote/release@f4423760122463bf03a8d161c6f0bc4173afb6e0
+        uses: changenote/action@b5a808ce21642ccc01587dc66fd34ce522b74da9 # v0.4.0
         with:
-          operation: manage-pr
           base-branch: main
-          commit-message: 'chore(release): version Display Loom'
-          pr-title: 'chore(release): version Display Loom'
 
   select:
     name: Select release commit
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.operation == 'retry-publication')
+    if: ${{ !github.event.created }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
-      release-commit: ${{ steps.select.outputs.release-commit }}
-      releases: ${{ steps.select.outputs.releases }}
+      release-commit: ${{ steps.inspect.outputs.release-commit }}
+      version: ${{ steps.select.outputs.version }}
     steps:
       - name: Check out triggering commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -57,51 +44,42 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Check release request
-        id: request
+      - name: Check for a version change
+        id: change
         env:
           BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            echo 'publish=true' >>"$GITHUB_OUTPUT"
-          elif [[ "$BEFORE" == 0000000000000000000000000000000000000000 ]]; then
-            echo 'publish=false' >>"$GITHUB_OUTPUT"
-          else
-            status=0
-            git diff --quiet "$BEFORE" "$GITHUB_SHA" -- .changenote/releases.json || status=$?
-            case "$status" in
-              0) echo 'publish=false' >>"$GITHUB_OUTPUT" ;;
-              1) echo 'publish=true' >>"$GITHUB_OUTPUT" ;;
-              *) exit "$status" ;;
-            esac
-          fi
+          changed="$(git diff --name-only "$BEFORE" "$GITHUB_SHA" -- Configuration/Version.xcconfig)"
+          [[ -z "$changed" ]] || echo 'changed=true' >>"$GITHUB_OUTPUT"
 
-      - name: Select verified batch
-        id: select
-        if: steps.request.outputs.publish == 'true'
-        uses: narumiruna/changenote/release@f4423760122463bf03a8d161c6f0bc4173afb6e0
+      - name: Inspect verified release
+        id: inspect
+        if: steps.change.outputs.changed == 'true'
+        uses: changenote/action/inspect@b5a808ce21642ccc01587dc66fd34ce522b74da9 # v0.4.0
         with:
-          operation: select
           base-branch: main
-          retry: ${{ github.event_name == 'workflow_dispatch' && inputs.operation == 'retry-publication' }}
 
-      - name: Check automatic release selection
-        if: github.event_name == 'push' && steps.select.outputs.release-commit != ''
+      - name: Select release from triggering push
+        id: select
+        if: steps.inspect.outputs.publication-needed == 'true'
         env:
           BEFORE: ${{ github.event.before }}
-          RELEASE_COMMIT: ${{ steps.select.outputs.release-commit }}
+          RELEASE_COMMIT: ${{ steps.inspect.outputs.release-commit }}
+          RELEASES: ${{ steps.inspect.outputs.releases }}
         run: |
           set -euo pipefail
-          # Bash 3.2 does not apply errexit to [[ ... ]]; exit explicitly.
-          [[ "$RELEASE_COMMIT" != "$BEFORE" ]] || exit 1
+          [[ -n "$RELEASE_COMMIT" && "$RELEASE_COMMIT" != "$BEFORE" ]] || exit 1
           git merge-base --is-ancestor "$BEFORE" "$RELEASE_COMMIT"
           git merge-base --is-ancestor "$RELEASE_COMMIT" "$GITHUB_SHA"
+          version="$(jq -er '.[] | select(.package == "display-loom") | .version' <<<"$RELEASES")"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          echo "version=$version" >>"$GITHUB_OUTPUT"
 
   package:
     name: Test and package universal DMG
     needs: select
-    if: needs.select.outputs.release-commit != ''
+    if: needs.select.outputs.version != ''
     runs-on: macos-26
     timeout-minutes: 60
     env:
@@ -114,17 +92,14 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
-      - name: Install release check tools
-        run: |
-          brew install xcodegen
-          cargo install --git https://github.com/narumiruna/changenote --rev f4423760122463bf03a8d161c6f0bc4173afb6e0 --locked
+      - name: Install XcodeGen
+        run: brew install xcodegen
 
       - name: Run release script tests
         run: |
-          uv run --no-project --with pyyaml python scripts/test-changenote.py
+          uv run --no-project --with changenote --with pyyaml python scripts/test-changenote.py
           uv run --no-project python scripts/tests/test_release.py
 
       - name: Run unit tests without live displays
@@ -139,14 +114,11 @@ jobs:
 
       - name: Build DMG
         env:
-          RELEASES: ${{ needs.select.outputs.releases }}
-        run: |
-          set -euo pipefail
-          version="$(jq -er '.[] | select(.package == "display-loom") | .version' <<<"$RELEASES")"
-          ./scripts/package-release.sh "$version"
+          VERSION: ${{ needs.select.outputs.version }}
+        run: ./scripts/package-release.sh "$VERSION"
 
       - name: Retain release package
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: display-loom-dmg
           path: |
@@ -164,6 +136,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: write
+    env:
+      VERSION: ${{ needs.select.outputs.version }}
     concurrency:
       group: changenote-publication-main
       cancel-in-progress: false
@@ -175,35 +149,26 @@ jobs:
           fetch-depth: 0
 
       - name: Download release package
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: display-loom-dmg
           path: .release
 
       - name: Verify downloaded package
-        id: package
-        env:
-          RELEASES: ${{ needs.select.outputs.releases }}
         run: |
           set -euo pipefail
-          version="$(jq -er '.[] | select(.package == "display-loom") | .version' <<<"$RELEASES")"
-          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
-          artifact="Display-Loom-$version.dmg"
+          artifact="Display-Loom-$VERSION.dmg"
           [[ "$(<".release/$artifact.commit")" == "$(git rev-parse HEAD)" ]] || exit 1
           checksum="$(cd .release && shasum -a 256 "$artifact")"
           [[ "$(<".release/$artifact.sha256")" == "$checksum" ]] || exit 1
-          (cd .release && shasum -a 256 -c "$artifact.sha256")
-          echo "version=$version" >>"$GITHUB_OUTPUT"
 
       - name: Publish verified tag and release notes
-        uses: narumiruna/changenote/release@f4423760122463bf03a8d161c6f0bc4173afb6e0
+        uses: changenote/action/publish@b5a808ce21642ccc01587dc66fd34ce522b74da9 # v0.4.0
         with:
-          operation: publish
           base-branch: main
           expected-release-commit: ${{ needs.select.outputs.release-commit }}
 
       - name: Upload DMG and checksum
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.package.outputs.version }}
         run: CONFIRM_PUBLISH="v$VERSION" ./scripts/publish-release.sh "$VERSION"

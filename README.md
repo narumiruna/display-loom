@@ -158,11 +158,11 @@ These checks do not measure compositor cadence, physical output smoothness, GPU 
 
 ## Change notes and releases
 
-Use [changenote](https://github.com/narumiruna/changenote) for release notes and version updates. See the [release guide](docs/RELEASING.md) for setup and DMG release publication, and the [changelog](CHANGELOG.md) for release history.
+Use [changenote](https://github.com/changenote/changenote) for release notes and version updates. See the [release guide](docs/RELEASING.md) for setup and DMG release publication, and the [changelog](CHANGELOG.md) for release history.
 
 ## Development checks
 
-Run the release checks with [uv](https://docs.astral.sh/uv/), XcodeGen, and the pinned changenote CLI from the [release guide](docs/RELEASING.md) installed:
+Run the release checks with [uv](https://docs.astral.sh/uv/), XcodeGen, and the changenote CLI from the [release guide](docs/RELEASING.md) installed:
 
 ```sh
 just test-release

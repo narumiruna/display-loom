@@ -4,14 +4,13 @@ Display Loom is distributed outside the Mac App Store as a universal DMG for Int
 
 ## Change notes and versions
 
-[changenote](https://github.com/narumiruna/changenote) manages package `display-loom`. Install the CLI from the same source revision as the workflow Action and configuration schema:
+[changenote](https://github.com/changenote/changenote) manages package `display-loom`. The workflow uses the latest stable CLI from PyPI. For local use, install or upgrade it with uv:
 
 ```sh
-cargo install --git https://github.com/narumiruna/changenote \
-  --rev f4423760122463bf03a8d161c6f0bc4173afb6e0 --locked
+uv tool install --upgrade changenote
 ```
 
-Upgrade the CLI, Action, and schema pins together. Rust is needed for the changenote CLI, not for the Swift app.
+The workflow pins the [Changenote Action](https://github.com/changenote/action) by commit SHA, not the CLI version.
 
 `Configuration/Version.xcconfig` supplies `MARKETING_VERSION` for Debug and Release. Do not override it in `project.yml` or the generated project. A version bump does not require Xcode project regeneration. `CURRENT_PROJECT_VERSION` remains a separate build number in `project.yml`; changenote does not change it.
 
@@ -41,14 +40,14 @@ flowchart TD
     G --> H[Upload DMG and SHA-256 checksum]
 ```
 
-1. **Prepare Release PR** runs on pushes to `main`. It creates or updates one PR on `narumi/chore/changenote-release-main`. Reserve this branch for automation. The PR updates the version and `CHANGELOG.md`, saves `.changenote/releases.json`, and removes consumed notes. It never creates a tag or Release.
-2. Merging that PR changes the saved batch on `main`. The selection job verifies that the release tree matches changenote's generated changes. Ordinary pushes without a batch change do not publish an older batch. Initial repository pushes do not publish automatically.
+1. **Prepare Release PR** runs on pushes to `main`. It creates or updates one PR on `changenote-release/main`. Reserve this branch for automation. The PR updates the version and `CHANGELOG.md` and removes consumed notes. It does not create a tag or GitHub Release. The next version PR removes the old `.changenote/releases.json` file. Historical releases retain it in Git history.
+2. When a push changes `Configuration/Version.xcconfig`, the selection job uses Changenote to verify the release commit and check for missing tags or Releases. It selects only a release commit in that push. A push that creates the branch does not publish.
 3. The macOS job checks out the exact selected commit, runs changenote integration checks, mocked release-script checks, and XCTest without live display changes, and builds both `arm64` and `x86_64` into one app. It applies an ad-hoc signature with the existing sandbox entitlements, creates the DMG with `hdiutil`, and verifies the image.
 4. A private Actions artifact retains the DMG, checksum, and source-commit sidecar for seven days. The Ubuntu publication job verifies the checksum and sidecar before any tag or Release write.
 5. The pinned changenote Action rechecks the selected commit, creates the annotated `v<version>` tag and GitHub Release, and reads the Release body from that version's `CHANGELOG.md` entry. It does not move existing tags or rewrite existing Release text.
 6. The upload script checks the remote tag identity and attaches only the DMG and checksum. The source-commit sidecar is not a public asset.
 
-PR management and publication use separate concurrency groups. A later ordinary commit on `main` does not change the selected release source. If a newer version batch replaces the selected batch before publication, the Action stops before remote writes; inspect the newer release and retry explicitly. Do not merge another version PR until the previous version and its assets are complete.
+PR management and publication use separate concurrency groups. A later ordinary commit on `main` does not change the selected release source. If a newer version replaces the selected version before publication, the Action stops before remote writes. Do not merge another version PR until the previous version and its assets are complete.
 
 All required steps are in the same workflow. Tags created with `GITHUB_TOKEN` do not trigger another tag-push workflow.
 
@@ -57,7 +56,8 @@ All required steps are in the same workflow. Tags created with `GITHUB_TOKEN` do
 The repository owner must:
 
 1. Enable **Settings > Actions > General > Allow GitHub Actions to create and approve pull requests**.
-2. Permit the bot to push the managed release branch. The Action never approves or merges its PR.
+2. Permit the bot to push `changenote-release/main`. The Action never approves or merges its PR.
+   - Before upgrading from the old Action, close any open version PR from `narumi/chore/changenote-release-main`. The new Action uses a different branch and does not close the old PR.
 3. Permit `contents: write` and `pull-requests: write` for PR management, and `contents: write` for publication. Other jobs use read-only repository permissions.
 4. Merge the version PR with a maintainer account or a GitHub App token. Events created with a workflow's `GITHUB_TOKEN` do not start another workflow automatically.
 
@@ -65,16 +65,9 @@ No Apple secrets or protected `release` environment are required. The default `G
 
 PRs created with `GITHUB_TOKEN` do not automatically trigger separate PR CI workflows. If required checks must run before a version PR can merge, use a GitHub App token with repository contents and pull requests write permissions through the Action's `github-token` input. Token setup is an account-owner task; do not put tokens in change notes or source files.
 
-## Manual runs and retries
+## Retry a failed run
 
-Open **GitHub > Actions > Release > Run workflow**, select `main`, and choose:
-
-1. **`manage-pr`**: create or update the version PR only. This is the default and cannot publish.
-2. **`retry-publication`**: select the latest verified batch, including one whose tag and Release already exist, then rerun tests, packaging, publication, and asset upload. No version input or second version bump is needed.
-
-Retries support DMG batches prepared after this workflow migration. For the first DMG release, merge the workflow changes and their change note, then merge the generated version PR. Do not retry historical ZIP batches with this workflow: those commits contain the old packaging scripts and can require the previous signing setup. Existing tags and Releases are not converted.
-
-Use a full manual retry when no assets have been uploaded. If upload failed after an asset was attached, rerun the failed publication job while its seven-day Actions artifact is available. This reuses the exact packaged bytes. Regenerating a DMG can change its bytes even when the source commit is unchanged.
+The workflow has no **Run workflow** button. Open the failed run under **GitHub > Actions > Release** and use **Re-run failed jobs**. If publication failed, rerun that job while its seven-day Actions artifact is available. This reuses the exact packaged bytes. Regenerating a DMG can change its bytes even when the source commit is unchanged.
 
 The upload script checks both existing assets before it uploads missing ones. Matching assets are retained. Different bytes, unexpected asset names, draft Releases, tag conflicts, API errors, or an invalid checksum stop the process. It never uses `--clobber`, deletes an existing asset, or moves a tag. After artifact expiry or an immutable-asset conflict, inspect the existing Release before deciding how to recover; publish a new patch version if a public artifact needs replacement.
 
@@ -107,7 +100,7 @@ It requires GitHub CLI authentication and does not create a tag or Release. All 
 
 ## Local checks
 
-With the matching changenote CLI, XcodeGen, and uv installed:
+With the latest stable changenote CLI, XcodeGen, and uv installed:
 
 ```sh
 just test-release
