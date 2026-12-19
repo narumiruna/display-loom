@@ -12,6 +12,18 @@ Create multiple virtual displays on macOS, with resolutions up to 8K. Choose 60 
 
 ## Install
 
+### Install with just
+
+With [just](https://github.com/casey/just) installed, run from the repository root:
+
+```sh
+just install
+```
+
+This downloads the latest official DMG, checks its SHA-256 checksum, and installs **Display Loom.app** in **Applications**. It does not replace an existing copy or open the app. You need write access to **Applications**. You do not need Xcode or a GitHub account.
+
+### Install manually
+
 Open the [latest GitHub Release](https://github.com/narumiruna/display-loom/releases/latest) and use the steps for its file format. Existing releases can have ZIP assets instead of a DMG.
 
 Download the package and matching `.sha256` file from the same Release. Save both files in the same directory. Replace `<version>` below with the version in the downloaded filenames. If you saved the files outside **Downloads**, change the directory path too.
@@ -35,6 +47,8 @@ Continue only if `shasum` succeeds and prints the package filename followed by `
    ```
 
    After verification, open the DMG and drag **Display Loom.app** to **Applications**.
+
+### First launch
 
 A matching checksum checks file integrity; it does not verify the publisher. New DMG builds use ad-hoc signing, not Developer ID signing or Apple notarization. Gatekeeper can block downloaded copies.
 
